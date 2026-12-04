@@ -33,15 +33,24 @@ const env = {
 };
 
 const ev = (seq, event, ts = `${seq}.0`) => ({ sequence_number: seq, consensus_timestamp: ts, event });
-const mint = (tokenId, serial, stoneId, extra = {}) => ({ event: "MINT", token_id: tokenId, serials: [String(serial)], stone_id: stoneId, ...extra });
+// the item's ID is in umina_id or achala_id, after its prefix (umina-achala-web#144)
+const mint = (tokenId, serial, itemId) => ({
+  event: "MINT",
+  token_id: tokenId,
+  serials: [String(serial)],
+  [itemId.startsWith("ACHALA-") ? "achala_id" : "umina_id"]: itemId,
+});
+const burn = (tokenId, serial) => ({ event: "BURN", token_id: tokenId, serials: [String(serial)] });
 const listed = (tokenId, serial, price) => ({ event: "LISTED", token_id: tokenId, serials: [String(serial)], price, currency: "HBAR" });
 const unlisted = (tokenId, serial) => ({ event: "UNLISTED", token_id: tokenId, serials: [String(serial)], reason: "sold" });
 
 const provenanceEvents = [
   ev(1, mint(UMINA, 15, "UMINA-2026-AG-01")),
   ev(2, mint(UMINA, 19, "UMINA-2026-AU-01")),
-  ev(3, mint(ACHALA, 6, "ACHALA-2026-PE-02", { from_stone_ids: ["UMINA-2026-AU-01"] })),
+  ev(3, mint(ACHALA, 6, "ACHALA-2026-PE-02")),
   ev(4, mint(UMINA, 16, "UMINA-2026-CH-99")),
+  ev(5, mint(UMINA, 17, "UMINA-2026-QZ-01")),
+  ev(6, burn(UMINA, 17)),
 ];
 
 function setup({ display = [ev(10, listed(UMINA, 15, "45")), ev(11, listed(ACHALA, 6, "120"))], holders, account } = {}) {
@@ -94,7 +103,7 @@ describe("prepare", () => {
   test("builds the listed item's sale at the listed price, signed by UA and the Treasury, for one node", async () => {
     const { sales, client } = setup();
     const out = await sales.prepare({ token: "umina", serial: 15, buyer: BUYER });
-    expect(out).toMatchObject({ stoneId: "UMINA-2026-AG-01", price: { amount: "45", currency: "HBAR" }, nfts: [`${UMINA}/15`] });
+    expect(out).toMatchObject({ itemId: "UMINA-2026-AG-01", price: { amount: "45", currency: "HBAR" }, nfts: [`${UMINA}/15`] });
     const tx = Transaction.fromBytes(Buffer.from(out.transaction, "base64"));
     expect(tx.transactionId.accountId.toString()).toBe(OPERATOR); // UA pays the fee
     expect(tx.nodeAccountIds).toHaveLength(1);
@@ -108,11 +117,13 @@ describe("prepare", () => {
     client.close();
   });
 
-  test("an Achala moves with its mounted stones", async () => {
+  test("an Achala is one NFT: its stones are in its metadata", async () => {
     const { sales, client } = setup();
     const out = await sales.prepare({ token: "achala", serial: "6", buyer: BUYER });
-    expect(out.nfts).toEqual([`${ACHALA}/6`, `${UMINA}/19`]);
+    expect(out).toMatchObject({ itemId: "ACHALA-2026-PE-02", nfts: [`${ACHALA}/6`] });
     expect(out.price.amount).toBe("120");
+    const tx = Transaction.fromBytes(Buffer.from(out.transaction, "base64"));
+    expect([...tx.nftTransfers.keys()].map(String)).toEqual([ACHALA]);
     client.close();
   });
 
@@ -126,16 +137,16 @@ describe("prepare", () => {
     client.close();
   });
 
-  test("refuses an item the Treasury no longer holds, and a stone mounted in an Achala", async () => {
+  test("refuses an item the Treasury no longer holds, and a burned one", async () => {
     const { sales, client } = setup({ holders: { account_id: BUYER, deleted: false } });
     await expect(sales.prepare({ token: "umina", serial: 15, buyer: BUYER })).rejects.toMatchObject({ code: "not_available" });
     client.close();
-    const mounted = setup({ display: [ev(10, listed(UMINA, 19, "30"))] });
-    await expect(mounted.sales.prepare({ token: "umina", serial: 19, buyer: BUYER })).rejects.toMatchObject({
+    const burned = setup({ display: [ev(10, listed(UMINA, 17, "30"))] });
+    await expect(burned.sales.prepare({ token: "umina", serial: 17, buyer: BUYER })).rejects.toMatchObject({
       code: "not_available",
-      details: { problems: [expect.stringMatching(/ACHALA-2026-PE-02/)] },
+      details: { problems: [expect.stringMatching(/burned/)] },
     });
-    mounted.client.close();
+    burned.client.close();
   });
 
   test("a buyer not associated with a token is told which, so the site can offer to associate", async () => {
@@ -231,7 +242,7 @@ describe("submit", () => {
     const { sales, state, client, catalog } = setup();
     const prepared = await sales.prepare({ token: "umina", serial: 15, buyer: BUYER });
     const { result, done } = await sales.submit({ saleId: prepared.saleId, transaction: await walletSign(prepared.transaction) });
-    expect(result).toEqual({ status: "SUCCESS", transactionId: prepared.transactionId, stoneId: "UMINA-2026-AG-01", nfts: [`${UMINA}/15`] });
+    expect(result).toEqual({ status: "SUCCESS", transactionId: prepared.transactionId, itemId: "UMINA-2026-AG-01", nfts: [`${UMINA}/15`] });
     // the transaction sent is the server's, with all three signatures
     const sent = execute.mock.contexts[0];
     for (const k of [operatorKey, treasuryKey, buyerKey]) expect(k.publicKey.verifyTransaction(sent)).toBe(true);
@@ -241,7 +252,7 @@ describe("submit", () => {
       [env.HCS_DISPLAY_TOPIC_ID, "UNLISTED"],
     ]);
     expect(state.submitted[0].message).toMatchObject({ buyer_id: BUYER, seller_id: TREASURY, sold_for: "45", ref: prepared.transactionId });
-    expect(state.submitted[1].message).toMatchObject({ stone_id: "UMINA-2026-AG-01", reason: "sold" });
+    expect(state.submitted[1].message).toMatchObject({ umina_id: "UMINA-2026-AG-01", reason: "sold" });
     expect(catalog.request).toHaveBeenCalledTimes(1);
     // sold: the same item cannot be prepared again, and the sale cannot be sent twice
     await expect(sales.prepare({ token: "umina", serial: 15, buyer: BUYER })).rejects.toMatchObject({ code: "not_listed" });
@@ -249,12 +260,16 @@ describe("submit", () => {
     client.close();
   });
 
-  test("an Achala's SALE names its stones", async () => {
+  test("an Achala's SALE and UNLISTED name the Achala only", async () => {
     const { sales, state, client } = setup();
     const prepared = await sales.prepare({ token: "achala", serial: 6, buyer: BUYER });
     const { done } = await sales.submit({ saleId: prepared.saleId, transaction: await walletSign(prepared.transaction) });
     await done;
-    expect(state.submitted[0].message).toMatchObject({ stone_id: "ACHALA-2026-PE-02", from_stone_ids: ["UMINA-2026-AU-01"], umina_serials: ["19"] });
+    expect(state.submitted[0].message).toMatchObject({ event: "SALE", achala_id: "ACHALA-2026-PE-02", token_id: ACHALA, serials: ["6"] });
+    expect(state.submitted[1].message).toMatchObject({ event: "UNLISTED", achala_id: "ACHALA-2026-PE-02", reason: "sold" });
+    for (const { message } of state.submitted) {
+      for (const old of ["stone_id", "from_stone_ids", "umina_token_id", "umina_serials"]) expect(message).not.toHaveProperty(old);
+    }
     client.close();
   });
 
@@ -322,7 +337,7 @@ describe("HTTP", () => {
     const prepared = await (await post("/api/sale/prepare", { token: "umina", serial: 15, buyer: BUYER })).json();
     const res = await post("/api/sale/submit", { saleId: prepared.saleId, transaction: await walletSign(prepared.transaction) });
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ status: "SUCCESS", stoneId: "UMINA-2026-AG-01" });
+    expect(await res.json()).toMatchObject({ status: "SUCCESS", itemId: "UMINA-2026-AG-01" });
   });
 
   test("errors answer a code and an HTTP status", async () => {

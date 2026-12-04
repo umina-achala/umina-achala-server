@@ -35,9 +35,11 @@ POST /api/sale/submit   ──▶    takes only the buyer's signature,
 
 | | Body | Answer |
 |---|---|---|
-| `POST /api/sale/prepare` | `{ "token": "umina" \| "achala", "serial": 15, "buyer": "0.0.N" }` | `{ saleId, transaction (base64), transactionId, stoneId, price, nfts, expiresAt }` |
-| `POST /api/sale/submit` | `{ "saleId": "...", "transaction": "<base64, signed by the buyer>" }` | `{ status, transactionId, stoneId, nfts }` |
+| `POST /api/sale/prepare` | `{ "token": "umina" \| "achala", "serial": 15, "buyer": "0.0.N" }` | `{ saleId, transaction (base64), transactionId, itemId, price, nfts, expiresAt }` |
+| `POST /api/sale/submit` | `{ "saleId": "...", "transaction": "<base64, signed by the buyer>" }` | `{ status, transactionId, itemId, nfts }` |
 | `GET /api/health` | | `{ ok, network, pendingSales, catalog }` |
+
+`itemId` is the item's ID from its MINT event (`UMINA-…` or `ACHALA-…`). `nfts` lists the one NFT that moves: an Achala is one NFT, and its stones are in its metadata.
 
 An error answers `{ "error": { "code", "message", ... } }`:
 
@@ -46,7 +48,7 @@ An error answers `{ "error": { "code", "message", ... } }`:
 | `bad_request` | 400 | The input's shape, an unknown account, or UA's own account as buyer |
 | `bad_signature` | 400 | Not the prepared transaction, or not signed by the buyer's key |
 | `not_listed` | 404 | Not for sale |
-| `not_available` | 409 | Not held by the Treasury, mounted in an Achala, or just sold |
+| `not_available` | 409 | Not held by the Treasury, burned, or just sold |
 | `being_bought` | 409 | Another buyer's sale of the item is pending; `retryAfter` (and the `Retry-After` header) gives the seconds until it ends. The same buyer starting again replaces their own pending sale |
 | `not_associated` | 409 | The buyer must associate `tokens` first |
 | `insufficient_balance` | 409 | The buyer's account holds less HBAR than the price; refused before anything is signed, so UA pays no fee for a transfer the network would refuse |

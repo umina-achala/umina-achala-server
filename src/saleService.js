@@ -7,8 +7,9 @@
  * prepare({ token, serial, buyer }):
  *   checks the item is listed since it last came to the Treasury (the price
  *   comes from the display topic, never from the browser), the Treasury holds
- *   it (an Achala with its stones, sale/lib.js planSale), the buyer's account
- *   can receive the NFTs and holds at least the price in HBAR, and no other
+ *   it (one NFT, an Umiña or an Achala; an Achala carries its stones in its
+ *   metadata, umina-achala-web#144; sale/lib.js planSale), the buyer's account
+ *   can receive the NFT and holds at least the price in HBAR, and no other
  *   buyer's sale of it is pending (the same buyer starting again replaces
  *   their own pending sale). Builds the one
  *   atomic transfer (sale/lib.js saleTransaction) with UA as payer, one node
@@ -37,11 +38,10 @@
 import { randomUUID } from "crypto";
 import { AccountId, Hbar, PublicKey, Transaction } from "umina-achala-chain/sdk";
 import { planSale, recordSold, saleTransaction } from "umina-achala-chain/sale";
-import { loadSubmitKey, submitEvent } from "umina-achala-chain/hcs";
+import { itemIdOfEvent, loadSubmitKey, submitEvent } from "umina-achala-chain/hcs";
 import { parseEcdsaKey } from "umina-achala-chain/keys";
-import { readDisplay, readProvenance } from "umina-achala-chain/provenance";
+import { mintOfSerial, readDisplay, readProvenance } from "umina-achala-chain/provenance";
 import { buyerAccount, latestArrival } from "umina-achala-chain/mirror";
-import { mintOfSerial } from "umina-achala-chain/achala";
 import { currentListing } from "umina-achala-chain/display";
 import { TOKEN_CLASSES } from "umina-achala-chain/token";
 
@@ -161,17 +161,18 @@ export function createSaleService({ client, env, catalog, deps = {} }) {
     if (provenance.problem || display.problem) throw new SaleError("failed", provenance.problem ?? display.problem);
     const mint = mintOfSerial(provenance.events, tokenId, serial);
     if (!mint) throw new SaleError("not_listed", `${tokenId}/${serial} is not for sale`);
+    const itemId = itemIdOfEvent(mint.event) ?? `${tokenId}/${serial}`;
     const since = await d.latestArrival(tokenId, serial, env.TREASURY_ID);
     const listing = currentListing(display.events, tokenId, serial, since);
-    if (!listing.listed) throw new SaleError("not_listed", `${mint.event.stone_id} is not for sale`);
+    if (!listing.listed) throw new SaleError("not_listed", `${itemId} is not for sale`);
 
-    // What moves, held by the Treasury (an Achala with its stones)
+    // What moves: the one NFT, not burned and held by the Treasury
     const plan = await planSale(env, provenance.events, { tokenClass, serial }, d.holders ? { holders: d.holders } : {});
-    if (plan.problems.length) throw new SaleError("not_available", `${mint.event.stone_id} is not available`, { problems: plan.problems });
+    if (plan.problems.length) throw new SaleError("not_available", `${itemId} is not available`, { problems: plan.problems });
     const nftKeys = plan.nftIds.map(nftKey);
     const held = nftKeys.map((k) => locks.get(k)).filter(Boolean);
     if (held.some((lock) => lock.until)) {
-      throw new SaleError("not_available", `${mint.event.stone_id} was just sold`);
+      throw new SaleError("not_available", `${itemId} was just sold`);
     }
     // A pending sale: another buyer's holds the item until it expires; the same
     // buyer starting again (after declining, or from another tab) replaces it
@@ -179,12 +180,12 @@ export function createSaleService({ client, env, catalog, deps = {} }) {
     const others = pendingIds.map((id) => pending.get(id)).filter((sale) => sale && sale.parties.buyerId !== buyer);
     if (others.length) {
       const endsAt = Math.max(...others.map((sale) => sale.expiresAt));
-      throw new SaleError("being_bought", `${mint.event.stone_id} is being bought; try again when that sale ends`, {
+      throw new SaleError("being_bought", `${itemId} is being bought; try again when that sale ends`, {
         retryAfter: Math.max(1, Math.ceil((endsAt - d.now()) / 1000)),
       });
     }
 
-    // The buyer can receive every token that moves
+    // The buyer can receive the token
     const tokenIds = [...new Set(plan.nftIds.map((id) => id.tokenId.toString()))];
     const account = await d.buyerAccount(buyer, tokenIds);
     if (!account) throw new SaleError("bad_request", `account ${buyer} does not exist on ${env.NETWORK}`);
@@ -223,13 +224,13 @@ export function createSaleService({ client, env, catalog, deps = {} }) {
 
     const saleId = randomUUID();
     const expiresAt = d.now() + VALID_SECONDS * 1000;
-    pending.set(saleId, { tx, plan, parties, buyerKey: account.key, nftKeys, expiresAt, stoneId: mint.event.stone_id });
+    pending.set(saleId, { tx, plan, parties, buyerKey: account.key, nftKeys, expiresAt, itemId });
     for (const k of nftKeys) locks.set(k, { saleId });
     return {
       saleId,
       transaction: Buffer.from(tx.toBytes()).toString("base64"),
       transactionId: tx.transactionId.toString(),
-      stoneId: mint.event.stone_id,
+      itemId,
       price: { amount: listing.price, currency: "HBAR" },
       nfts: nftKeys,
       expiresAt: new Date(expiresAt).toISOString(),
@@ -273,18 +274,18 @@ export function createSaleService({ client, env, catalog, deps = {} }) {
     } catch (err) {
       for (const k of sale.nftKeys) locks.delete(k);
       const status = err?.status?.toString?.() ?? err?.message ?? "unknown";
-      d.log.error(`sale ${saleId} (${sale.stoneId}) failed: ${status}`);
+      d.log.error(`sale ${saleId} (${sale.itemId}) failed: ${status}`);
       throw new SaleError("failed", `the sale did not go through: ${status}`, { status });
     }
     for (const k of sale.nftKeys) locks.set(k, { until: d.now() + SOLD_HOLD_MS });
-    d.log.log(`sold ${sale.stoneId} (${sale.nftKeys.join(", ")}) to ${sale.parties.buyerId}: ${saleTxId}`);
+    d.log.log(`sold ${sale.itemId} (${sale.nftKeys.join(", ")}) to ${sale.parties.buyerId}: ${saleTxId}`);
 
     const done = after(sale, saleTxId);
     return {
       result: {
         status: receipt.status.toString(),
         transactionId: saleTxId,
-        stoneId: sale.stoneId,
+        itemId: sale.itemId,
         nfts: sale.nftKeys,
       },
       done,
@@ -298,7 +299,7 @@ export function createSaleService({ client, env, catalog, deps = {} }) {
     const serial = String(plan.nftId.serial);
     try {
       const recorded = await recordSold(client, env, { ...parties, saleTxId }, plan, { submitKey, submit: d.submitEvent });
-      for (const p of recorded.problems) d.log.error(`❌ sale ${saleTxId} (${sale.stoneId}) settled, but ${p}`);
+      for (const p of recorded.problems) d.log.error(`❌ sale ${saleTxId} (${sale.itemId}) settled, but ${p}`);
       // The builder reads the display topic from the mirror node: wait until it shows the UNLISTED
       if (recorded.unlistedTxId) {
         for (let i = 0; i < UNLISTED_TRIES; i++) {
